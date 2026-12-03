@@ -13,7 +13,7 @@ fmt() { # pct resets_at [format]
   [ -z "$1" ] && return
   local p=${1%.*} t=""
   [ -n "$2" ] && [ "$2" != 0 ] && t=$(dt "$2" "${3:-%a}")
-  local c="${E}[32m"; [ "$p" -ge 70 ] && c="${E}[33m"; [ "$p" -ge 90 ] && c="${E}[31m"
+  local c="${E}[32m"; [ "$p" -ge 80 ] && c="${E}[1;38;5;214m"; [ "$p" -ge 95 ] && c="${E}[1;38;5;196m"
   printf "${c}%s%%${E}[0m→%s" "$p" "$t"
 }
 
@@ -25,33 +25,41 @@ r7=$(echo "$in" | jq -r '.rate_limits.seven_day.resets_at // empty')
 # weekly reset equals another account's cached one to the second.
 dup=""
 for f in "$cache"/*.json; do
-  [ -e "$f" ] || continue; [ "$(jq -r .a "$f")" = "$acct" ] && continue
-  [ -n "$r7" ] && [ "$(jq -r '.r.seven_day.resets_at // empty' "$f")" = "$r7" ] && dup=1
+  [ -e "$f" ] || continue; [ "$(jq -r .a "$f" 2>/dev/null)" = "$acct" ] && continue
+  [ -n "$r7" ] && [ "$(jq -r '.r.seven_day.resets_at // empty' "$f" 2>/dev/null)" = "$r7" ] && dup=1
 done
-[ -n "$f7$f5" ] && [ -z "$dup" ] && echo "$in" | jq -c --arg a "$acct" --argjson t "$now" '{a:$a,t:$t,r:.rate_limits}' > "$cache/$acct.json"
+# Keep the last known 5h window when a response omits it (e.g. while the 5h limit is hit).
+mine="$cache/$acct.json"
+if [ -n "$f7$f5" ] && [ -z "$dup" ]; then
+  prev=$(jq -c . "$mine" 2>/dev/null) && [ -n "$prev" ] || prev='{}'
+  tmp="$mine.$$.tmp"
+  echo "$in" | jq -c --arg a "$acct" --argjson t "$now" --argjson p "$prev" '
+    # Idle tabs resend old numbers: within one window usage only grows, and an older window never replaces a newer one.
+    def newer($n;$o): if $n == null then $o elif $o == null then $n
+      elif $n.resets_at < $o.resets_at then $o
+      elif $n.resets_at == $o.resets_at and $n.used_percentage < $o.used_percentage then $o else $n end;
+    {a:$a,t:$t,r:(.rate_limits + {five_hour:newer(.rate_limits.five_hour;$p.r.five_hour), seven_day:newer(.rate_limits.seven_day;$p.r.seven_day)} | with_entries(select(.value != null)))}' > "$tmp" && [ -s "$tmp" ] && mv "$tmp" "$mine"
+  rm -f "$tmp"
+  # Show the cache: an idle tab's own stdin can be behind what other tabs already used.
+  if [ -s "$mine" ]; then
+    f5=$(jq -r '.r.five_hour.used_percentage // empty' "$mine"); r5=$(jq -r '.r.five_hour.resets_at // empty' "$mine")
+    f7=$(jq -r '.r.seven_day.used_percentage // empty' "$mine"); r7=$(jq -r '.r.seven_day.resets_at // empty' "$mine")
+    [ -n "$r5" ] && [ "${r5%.*}" -lt "$now" ] && { f5=0; r5=""; }
+  fi
+fi
 
 out="[$acct] 5h $(fmt "$f5" "$r5" %H:%M) · 7d $(fmt "$f7" "$r7")"
 [ -z "$f5$f7" ] && out="[$acct] quota: waiting for first response"
 [ -n "$dup" ] && out="[$acct] 7d ? (previous account's data)"
 hint=""
-[ -n "$f5" ] && [ "${f5%.*}" -ge 90 ] && hint=" ${E}[31m⇄ 5h almost out${E}[0m"
-[ -n "$f7" ] && [ "${f7%.*}" -ge 90 ] && hint=" ${E}[31m⇄ week almost out${E}[0m"
+[ -n "$f5" ] && [ "${f5%.*}" -ge 95 ] && hint=" ${E}[31m⇄ 5h almost out${E}[0m"
+[ -n "$f7" ] && [ "${f7%.*}" -ge 95 ] && hint=" ${E}[31m⇄ week almost out${E}[0m"
 
-for f in "$cache"/*.json; do
-  [ -e "$f" ] || continue
-  o=$(jq -r .a "$f"); [ "$o" = "$acct" ] && continue
-  if [ "$(jq -r '.r.seven_day // empty' "$f")" = "" ]; then out="$out | [$o] 7d ?"; continue; fi
-  o5=$(jq -r '.r.five_hour.used_percentage // empty' "$f"); o5r=$(jq -r '.r.five_hour.resets_at // 0' "$f")
-  o7=$(jq -r '.r.seven_day.used_percentage // empty' "$f"); o7r=$(jq -r '.r.seven_day.resets_at // 0' "$f")
-  [ "$o5r" -lt "$now" ] && o5=0
-  [ "$o7r" -gt 0 ] && [ "$o7r" -lt "$now" ] && { o7=0; while [ "$o7r" -lt "$now" ]; do o7r=$((o7r + 7*86400)); done; }
-  out="$out | [$o] 5h $(fmt "${o5:-0}") · 7d $(fmt "${o7:-0}" "$o7r")"
-done
 # Suggest switching: the account whose weekly window resets soonest and still has room (< 95%).
 best=""; bestr=9999999999
 for f in "$cache"/*.json; do
   [ -e "$f" ] || continue
-  a=$(jq -r .a "$f")
+  a=$(jq -r '.a // empty' "$f" 2>/dev/null); [ -z "$a" ] && continue   # empty/broken cache = unknown, not a fresh week
   p7=$(jq -r '.r.seven_day.used_percentage // 0' "$f"); rr=$(jq -r '.r.seven_day.resets_at // 0' "$f")
   p5=$(jq -r '.r.five_hour.used_percentage // 0' "$f"); r5x=$(jq -r '.r.five_hour.resets_at // 0' "$f")
   [ "$rr" -lt "$now" ] && { p7=0; rr=$((now + 7*86400)); }
@@ -60,7 +68,33 @@ for f in "$cache"/*.json; do
   [ "${p5%.*}" -ge 95 ] && continue
   [ "$rr" -lt "$bestr" ] && { best=$a; bestr=$rr; }
 done
-[ -z "$hint" ] && [ -n "$best" ] && [ "$best" != "$acct" ] && hint=" ${E}[33m⇄ [$best]${E}[0m"
+login=""
+if [ -z "$hint" ] && [ -n "$best" ] && [ "$best" != "$acct" ]; then
+  br5=$(jq -r '.r.five_hour.resets_at // 0' "$cache/$best.json")
+  why=""; [ "${br5%.*}" -gt 0 ] && [ "${br5%.*}" -lt "$now" ] && why=" (5h reset $(dt "$br5" %H:%M))"
+  login="/login $(clean "$best")$why"
+fi
+
+# Other accounts: default colour at any %; yellow only for the one to switch to.
+plain() { # pct resets_at [format]
+  local t=""; [ -n "$2" ] && [ "$2" != 0 ] && t=$(dt "$2" "${3:-%a}")
+  printf "%s%%→%s" "${1%.*}" "$t"
+}
+for f in "$cache"/*.json; do
+  [ -e "$f" ] || continue
+  o=$(jq -r '.a // empty' "$f" 2>/dev/null); [ -z "$o" ] && continue
+  [ "$o" = "$acct" ] && continue
+  if [ "$(jq -r '.r.seven_day // empty' "$f")" = "" ]; then seg="[$(clean "$o")] 7d ?"
+  else
+    o5=$(jq -r '.r.five_hour.used_percentage // empty' "$f"); o5r=$(jq -r '.r.five_hour.resets_at // 0' "$f")
+    o7=$(jq -r '.r.seven_day.used_percentage // empty' "$f"); o7r=$(jq -r '.r.seven_day.resets_at // 0' "$f")
+    [ "$o5r" -lt "$now" ] && { o5=0; o5r=""; }
+    [ "$o7r" -gt 0 ] && [ "$o7r" -lt "$now" ] && { o7=0; while [ "$o7r" -lt "$now" ]; do o7r=$((o7r + 7*86400)); done; }
+    seg="[$(clean "$o")] 5h $(plain "${o5:-0}" "$o5r" %H:%M) · 7d $(plain "${o7:-0}" "$o7r")"
+  fi
+  [ "$o" = "$best" ] && seg="${E}[33m${seg}${E}[0m"
+  out="$out | $seg"
+done
 
 # Project: shell alias that cd's into the project root (from ~/.zshrc / ~/.bashrc) or folder name,
 # plus the current subfolder when Claude has cd'ed below the root.
@@ -82,10 +116,34 @@ model=$(echo "$in" | jq -r '.model.display_name // .model.id // empty'); model=$
 cx=$(echo "$in" | jq -r '.context_window.used_percentage // empty')
 mi=""
 [ -n "$model" ] && mi="${E}[35m${model}${E}[0m"
+ck=0
 if [ -n "$cx" ]; then
-  cp=${cx%.*}; cc="${E}[32m"; [ "$cp" -ge 60 ] && cc="${E}[33m"; [ "$cp" -ge 80 ] && cc="${E}[31m"
-  mi="$mi ${cc}ctx ${cp}%${E}[0m"
+  # Shown and coloured by tokens, not %: every turn resends them, and 10% of a 1M window is already 100k.
+  size=$(echo "$in" | jq -r '.context_window.context_window_size // 200000'); cp=${cx%.*}; ck=$((cp * size / 100000))
+  cc="${E}[32m"; [ "$ck" -ge 200 ] && cc="${E}[1;38;5;214m"; [ "$ck" -ge 300 ] && cc="${E}[1;38;5;196m"
+  mi="$mi ${cc}ctx ${ck}k${E}[0m"
 fi
 [ -n "$mi" ] && mi="$mi  "
+
+# Tips (at most 2, no tokens spent): clear a big or stale context, switch account, 5h pace.
+tips=()
+tp=$(echo "$in" | jq -r '.transcript_path // empty'); idle=0
+if [ -n "$tp" ] && [ -f "$tp" ]; then
+  mt=$(stat -c %Y "$tp" 2>/dev/null || stat -f %m "$tp"); idle=$(( (now - mt) / 60 ))   # Linux / macOS
+fi
+# Another account has its own prompt cache, so a big context is rewritten in full after /login.
+[ -n "$login" ] && [ "$ck" -ge 50 ] && login="/clear → $login"
+if [ "$ck" -ge 60 ] && [ "$idle" -ge 60 ]; then tips+=("/clear (idle ${idle}m, 1h cache expired)")
+elif [ "$ck" -ge 200 ]; then tips+=("/clear if starting a new task (${ck}k)"); fi
+[ -n "$login" ] && tips+=("⇄ $login")
+# Pace: the 5h window runs out before its reset at the average speed so far.
+if [ -n "$f5" ] && [ -n "$r5" ] && [ "${f5%.*}" -ge 20 ] && [ "${f5%.*}" -lt 95 ]; then
+  used=$((now - (${r5%.*} - 18000)))
+  if [ "$used" -ge 1200 ]; then
+    dry=$((${r5%.*} - 18000 + used * 100 / ${f5%.*}))
+    [ "$dry" -lt "$((${r5%.*} - 900))" ] && tips+=("5h runs out ~$(dt "$dry" %H:%M)")
+  fi
+fi
+[ ${#tips[@]} -gt 0 ] && hint="$hint ${E}[33m${tips[0]}${tips[1]:+ · ${tips[1]}}${E}[0m"
 
 printf "%s\n" "$proj$br$mi$out$hint"

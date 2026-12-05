@@ -30,6 +30,20 @@ for f in "$cache"/*.json; do
 done
 # Keep the last known 5h window when a response omits it (e.g. while the 5h limit is hit).
 mine="$cache/$acct.json"
+bonus="$HOME/.claude/quota-reset-bonus"
+mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }   # Linux / macOS
+# One-off weekly reset used: a fresh response (this tab's transcript written < 3 min ago) whose weekly % is 50+
+# points below the cache while the cached week is still running. Drop the account from the bonus file and take
+# the fresh numbers (the cache otherwise keeps the higher % of the same week).
+tp=$(echo "$in" | jq -r '.transcript_path // empty')
+if [ -n "$f7" ] && [ -z "$dup" ] && [ -s "$mine" ] && [ -n "$tp" ] && [ -f "$tp" ] && [ $((now - $(mtime "$tp"))) -lt 180 ]; then
+  c7=$(jq -r '.r.seven_day.used_percentage // 0' "$mine"); c7r=$(jq -r '.r.seven_day.resets_at // 0' "$mine")
+  if [ "${c7r%.*}" -gt "$now" ] && [ $(( ${c7%.*} - ${f7%.*} )) -ge 50 ]; then
+    [ -f "$bonus" ] && grep -vxF "$acct" "$bonus" > "$bonus.$$.tmp"; [ -f "$bonus.$$.tmp" ] && mv "$bonus.$$.tmp" "$bonus"
+    echo "$(dt "$now" '%d/%m %H:%M') $acct reset used: 7d ${c7%.*}% -> ${f7%.*}%" >> "$cache/reset-bonus.log"
+    rm -f "$mine"
+  fi
+fi
 if [ -n "$f7$f5" ] && [ -z "$dup" ]; then
   prev=$(jq -c . "$mine" 2>/dev/null) && [ -n "$prev" ] || prev='{}'
   tmp="$mine.$$.tmp"
@@ -48,9 +62,9 @@ if [ -n "$f7$f5" ] && [ -z "$dup" ]; then
   fi
 fi
 
-out="[$acct] 5h $(fmt "$f5" "$r5" %H:%M) · 7d $(fmt "$f7" "$r7")"
-[ -z "$f5$f7" ] && out="[$acct] quota: waiting for first response"
-[ -n "$dup" ] && out="[$acct] 7d ? (previous account's data)"
+out="$acct 5h$(fmt "$f5" "$r5" %H:%M) 7d$(fmt "$f7" "$r7")"
+[ -z "$f5$f7" ] && out="$acct quota: waiting for first response"
+[ -n "$dup" ] && out="$acct 7d ? (previous account's data)"
 hint=""
 [ -n "$f5" ] && [ "${f5%.*}" -ge 95 ] && hint=" ${E}[31m⇄ 5h almost out${E}[0m"
 [ -n "$f7" ] && [ "${f7%.*}" -ge 95 ] && hint=" ${E}[31m⇄ week almost out${E}[0m"
@@ -78,19 +92,20 @@ fi
 # Other accounts: default colour at any %; yellow only for the one to switch to.
 plain() { # pct resets_at [format]
   local t=""; [ -n "$2" ] && [ "$2" != 0 ] && t=$(dt "$2" "${3:-%a}")
-  printf "%s%%→%s" "${1%.*}" "$t"
+  printf "%s%%%s" "${1%.*}" "${t:+→$t}"
 }
 for f in "$cache"/*.json; do
   [ -e "$f" ] || continue
   o=$(jq -r '.a // empty' "$f" 2>/dev/null); [ -z "$o" ] && continue
   [ "$o" = "$acct" ] && continue
-  if [ "$(jq -r '.r.seven_day // empty' "$f")" = "" ]; then seg="[$(clean "$o")] 7d ?"
+  if [ "$(jq -r '.r.seven_day // empty' "$f")" = "" ]; then seg="$(clean "$o") 7d ?"
   else
     o5=$(jq -r '.r.five_hour.used_percentage // empty' "$f"); o5r=$(jq -r '.r.five_hour.resets_at // 0' "$f")
     o7=$(jq -r '.r.seven_day.used_percentage // empty' "$f"); o7r=$(jq -r '.r.seven_day.resets_at // 0' "$f")
     [ "$o5r" -lt "$now" ] && { o5=0; o5r=""; }
+    [ "${o5%.*}" -lt 95 ] && o5r=""   # its 5h reset time matters only while that window is full
     [ "$o7r" -gt 0 ] && [ "$o7r" -lt "$now" ] && { o7=0; while [ "$o7r" -lt "$now" ]; do o7r=$((o7r + 7*86400)); done; }
-    seg="[$(clean "$o")] 5h $(plain "${o5:-0}" "$o5r" %H:%M) · 7d $(plain "${o7:-0}" "$o7r")"
+    seg="$(clean "$o") 5h$(plain "${o5:-0}" "$o5r" %H:%M) 7d$(plain "${o7:-0}" "$o7r")"
   fi
   [ "$o" = "$best" ] && seg="${E}[33m${seg}${E}[0m"
   out="$out | $seg"
@@ -112,7 +127,7 @@ fi
 br=""
 [ -n "$dir" ] && b=$(git -C "$dir" branch --show-current 2>/dev/null) && b=$(clean "$b") && [ -n "$b" ] && br="${E}[34m⎇ ${b}${E}[0m  "
 
-model=$(echo "$in" | jq -r '.model.display_name // .model.id // empty'); model=$(clean "$model")
+model=$(echo "$in" | jq -r '.model.display_name // .model.id // empty'); model=$(clean "$model" | tr '[:upper:]' '[:lower:]' | tr -d ' ')   # "Opus 5.5" -> "opus5.5"
 cx=$(echo "$in" | jq -r '.context_window.used_percentage // empty')
 mi=""
 [ -n "$model" ] && mi="${E}[35m${model}${E}[0m"
@@ -127,10 +142,8 @@ fi
 
 # Tips (at most 2, no tokens spent): clear a big or stale context, switch account, 5h pace.
 tips=()
-tp=$(echo "$in" | jq -r '.transcript_path // empty'); idle=0
-if [ -n "$tp" ] && [ -f "$tp" ]; then
-  mt=$(stat -c %Y "$tp" 2>/dev/null || stat -f %m "$tp"); idle=$(( (now - mt) / 60 ))   # Linux / macOS
-fi
+idle=0
+[ -n "$tp" ] && [ -f "$tp" ] && idle=$(( (now - $(mtime "$tp")) / 60 ))
 # Another account has its own prompt cache, so a big context is rewritten in full after /login.
 [ -n "$login" ] && [ "$ck" -ge 50 ] && login="/clear → $login"
 if [ "$ck" -ge 60 ] && [ "$idle" -ge 60 ]; then tips+=("/clear (idle ${idle}m, 1h cache expired)")
@@ -144,6 +157,25 @@ if [ -n "$f5" ] && [ -n "$r5" ] && [ "${f5%.*}" -ge 20 ] && [ "${f5%.*}" -lt 95 
     [ "$dry" -lt "$((${r5%.*} - 900))" ] && tips+=("5h runs out ~$(dt "$dry" %H:%M)")
   fi
 fi
+# One-off weekly reset (file quota-reset-bonus: "expires=YYYY-MM-DD HH:MM", then one account per line).
+# Worth most when the week is nearly used up and its natural reset is still far: use at 7d >= 90% with >= 24h
+# to the natural reset; from 48h before expiry use it anyway, else it is lost. Hidden until then.
+ex=$(sed -n 's/^expires=//p' "$bonus" 2>/dev/null)
+exs=$(date -j -f "%Y-%m-%d %H:%M" "$ex" +%s 2>/dev/null || date -d "$ex" +%s 2>/dev/null)
+use=()
+if [ -n "$exs" ] && [ "$now" -lt "$exs" ]; then
+  while IFS= read -r a; do
+    case "$a" in ''|expires=*) continue;; esac
+    f="$cache/$a.json"; p=0; rr=0
+    [ -s "$f" ] && { p=$(jq -r '.r.seven_day.used_percentage // 0' "$f"); rr=$(jq -r '.r.seven_day.resets_at // 0' "$f"); }
+    p=${p%.*}; rr=${rr%.*}; [ "$rr" -lt "$now" ] && p=0
+    h=$(( (rr - now) / 3600 ))
+    if [ "$p" -ge 90 ] && [ "$h" -ge 24 ]; then use+=("$(clean "$a") (7d ${p}%, $((h / 24))d$((h % 24))h left)")
+    elif [ $(( (exs - now) / 3600 )) -lt 48 ]; then use+=("$(clean "$a") (expires $(dt "$exs" %d/%m))")
+    fi
+  done < "$bonus"
+fi
+[ ${#use[@]} -gt 0 ] && tips=("🔴 USE RESET ${use[0]}${use[1]:+ + ${use[1]}}" "${tips[@]}")
 [ ${#tips[@]} -gt 0 ] && hint="$hint ${E}[33m${tips[0]}${tips[1]:+ · ${tips[1]}}${E}[0m"
 
 printf "%s\n" "$proj$br$mi$out$hint"

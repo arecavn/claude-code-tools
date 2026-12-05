@@ -133,10 +133,20 @@ mi=""
 [ -n "$model" ] && mi="${E}[35m${model}${E}[0m"
 ck=0
 if [ -n "$cx" ]; then
-  # Shown and coloured by tokens, not %: every turn resends them, and 10% of a 1M window is already 100k.
-  size=$(echo "$in" | jq -r '.context_window.context_window_size // 200000'); cp=${cx%.*}; ck=$((cp * size / 100000))
-  cc="${E}[32m"; [ "$ck" -ge 200 ] && cc="${E}[1;38;5;214m"; [ "$ck" -ge 300 ] && cc="${E}[1;38;5;196m"
-  mi="$mi ${cc}ctx ${ck}k${E}[0m"
+  # used_percentage is against the effective window (e.g. an autoCompactWindow of 400k), while context_window_size
+  # can still say 1M: take tokens from current_usage and infer the window from tokens / %, snapped to 200k/400k/1M.
+  size=$(echo "$in" | jq -r '.context_window.context_window_size // 200000'); cp=${cx%.*}
+  tok=$(echo "$in" | jq -r '.context_window.current_usage | if . == null then empty else (.input_tokens // 0) + (.cache_creation_input_tokens // 0) + (.cache_read_input_tokens // 0) end')
+  win=$size
+  if [ -n "$tok" ] && [ "$tok" -gt 0 ] && [ "$cp" -gt 0 ]; then
+    w=$((tok * 100 / cp)); win=200000
+    for c in 400000 1000000; do d1=$((w - win)); d1=${d1#-}; d2=$((w - c)); d2=${d2#-}; [ "$d2" -lt "$d1" ] && win=$c; done
+  fi
+  [ -z "$tok" ] && tok=$((cp * win / 100))
+  ck=$((tok / 1000)); wl="$((win / 1000))k"; [ "$win" -ge 1000000 ] && wl="$((win / 1000000))M"
+  # Coloured by tokens too: every turn resends them, so 200k+ is costly whatever the window.
+  cc="${E}[32m"; { [ "$ck" -ge 200 ] || [ "$cp" -ge 70 ]; } && cc="${E}[1;38;5;214m"; { [ "$ck" -ge 300 ] || [ "$cp" -ge 90 ]; } && cc="${E}[1;38;5;196m"
+  mi="$mi ${cc}ctx${ck}k/${wl} ${cp}%${E}[0m"
 fi
 [ -n "$mi" ] && mi="$mi  "
 
